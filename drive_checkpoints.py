@@ -2,6 +2,7 @@
 import hashlib
 import re
 from pathlib import Path
+import time
 import uuid
 
 BS = chr(92)  # backslash, for escaping Drive query strings
@@ -23,6 +24,23 @@ def checksum(path):
         for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def next_chunk(request):
+    """One resumable-upload step that also survives network errors.
+
+    `next_chunk(num_retries=...)` retries only HTTP error responses; a timeout or dropped
+    connection while sending a chunk is raised immediately. The request then marks itself
+    as interrupted, and the next call asks Drive how much arrived and continues from there.
+    """
+    for attempt in range(RETRIES + 1):
+        try:
+            return request.next_chunk(num_retries=RETRIES)
+        except OSError as error:  # TimeoutError, ConnectionError and ssl.SSLError
+            if attempt == RETRIES:
+                raise
+            print(f'\nDrive upload interrupted ({error!r}); resuming in {2 ** attempt} s.', flush=True)
+            time.sleep(2 ** attempt)
 
 
 class DriveCheckpoints:
@@ -59,7 +77,7 @@ class DriveCheckpoints:
             fields='id,size,md5Checksum')
         uploaded = None
         while uploaded is None:
-            status, uploaded = request.next_chunk(num_retries=RETRIES)
+            status, uploaded = next_chunk(request)
             if status is not None:
                 print(f'\rDrive upload {path.name}: {status.progress():.0%}', end='', flush=True)
         print(f'\rVerifying Drive checkpoint: {path.name}', flush=True)

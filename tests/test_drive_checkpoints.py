@@ -51,9 +51,18 @@ class DriveCheckpointTests(unittest.TestCase):
 
     def test_upload_failure_retains_previous_checkpoint(self):
         self.files.create.return_value.next_chunk.side_effect = OSError('upload failed')
-        with self.assertRaises(OSError):
+        with patch('drive_checkpoints.time.sleep'), self.assertRaises(OSError):
             self.store.upload(self.path)
         self.files.delete.assert_not_called()
+
+    def test_network_error_during_a_chunk_resumes_the_upload(self):
+        chunk = self.files.create.return_value.next_chunk
+        chunk.side_effect = [TimeoutError('The read operation timed out'), (None, None), chunk.return_value]
+        with patch('drive_checkpoints.time.sleep') as sleep:
+            self.store.upload(self.path)
+        self.assertEqual(chunk.call_count, 3)
+        sleep.assert_called_once_with(1)
+        self.files.delete.assert_called_once_with(fileId='previous')
 
     def test_changed_previous_file_is_not_deleted(self):
         self.files.get.return_value.execute.return_value['parents'] = ['other-folder']
