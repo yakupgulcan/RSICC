@@ -9,13 +9,65 @@ BS = chr(92)  # backslash, for escaping Drive query strings
 # Colab shares one Drive API quota among its users; rate-limit errors are retried with
 # exponential backoff (up to a few minutes) instead of stopping the run.
 RETRIES = 8
+# The Google client waits 60 s for a response by default. Drive has needed longer to answer
+# the last chunk of a large checkpoint.
+RESPONSE_TIMEOUT = 300
+
+
+def is_temporary(error):
+    """Connection failures, server errors and rate limits; not full storage or missing access."""
+    import http.client
+    import ssl
+    if isinstance(error, (TimeoutError, ConnectionError, ssl.SSLError, http.client.HTTPException)):
+        return True
+    try:
+        from httplib2 import HttpLib2Error
+        if isinstance(error, HttpLib2Error):
+            return True
+    except ImportError:
+        pass
+    # googleapiclient.errors.HttpError carries the response and its JSON body.
+    status = getattr(getattr(error, 'resp', None), 'status', None)
+    if status is None:
+        return False
+    status = int(status)
+    # Drive reports rate limits as 403 with the reason rateLimitExceeded or userRateLimitExceeded.
+    return status == 429 or status >= 500 or (status == 403 and b'ratelimitexceeded' in error.content.lower())
+
+
+def next_chunk(transfer):
+    """transfer.next_chunk with retries after temporary failures (about 4 minutes in total).
+
+    The Google client's own num_retries is not used: it skips connection failures and the
+    request that asks Drive where an interrupted upload stopped. Calling next_chunk again
+    makes that request and continues from the last chunk Drive confirmed.
+    """
+    failures = 0
+    while True:
+        try:
+            return transfer.next_chunk()
+        except Exception as error:
+            if not is_temporary(error) or failures == RETRIES:
+                raise
+            wait = min(2 ** failures, 60)
+            failures += 1
+            print(f'\nDrive transfer interrupted ({type(error).__name__}: {error}); '
+                  f'retry {failures}/{RETRIES} in {wait} s', flush=True)
+            time.sleep(wait)
 
 
 def drive_service():
+    import socket
     import google.auth
     from googleapiclient.discovery import build
     credentials, _ = google.auth.default(scopes=['https://www.googleapis.com/auth/drive'])
-    return build('drive', 'v3', credentials=credentials, cache_discovery=False)
+    # The client takes its timeout from the socket default while it is built.
+    previous = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(RESPONSE_TIMEOUT)
+    try:
+        return build('drive', 'v3', credentials=credentials, cache_discovery=False)
+    finally:
+        socket.setdefaulttimeout(previous)
 
 
 def checksum(path):
@@ -24,23 +76,6 @@ def checksum(path):
         for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def next_chunk(request):
-    """One resumable-upload step that also survives network errors.
-
-    `next_chunk(num_retries=...)` retries only HTTP error responses; a timeout or dropped
-    connection while sending a chunk is raised immediately. The request then marks itself
-    as interrupted, and the next call asks Drive how much arrived and continues from there.
-    """
-    for attempt in range(RETRIES + 1):
-        try:
-            return request.next_chunk(num_retries=RETRIES)
-        except OSError as error:  # TimeoutError, ConnectionError and ssl.SSLError
-            if attempt == RETRIES:
-                raise
-            print(f'\nDrive upload interrupted ({error!r}); resuming in {2 ** attempt} s.', flush=True)
-            time.sleep(2 ** attempt)
 
 
 class DriveCheckpoints:
@@ -107,7 +142,7 @@ class DriveCheckpoints:
                                               chunksize=64 * 1024 * 1024)
                 done = False
                 while not done:
-                    _, done = transfer.next_chunk(num_retries=RETRIES)
+                    _, done = next_chunk(transfer)
             if temporary.stat().st_size != int(item['size']) or checksum(temporary) != item['md5Checksum']:
                 raise RuntimeError('Downloaded checkpoint failed verification.')
             temporary.replace(destination)

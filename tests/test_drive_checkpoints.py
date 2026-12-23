@@ -7,6 +7,16 @@ from unittest.mock import MagicMock, patch
 from drive_checkpoints import DriveCheckpoints, checksum
 
 
+class FakeHttpError(Exception):
+    """Same attributes as googleapiclient.errors.HttpError."""
+
+
+def http_error(status, content):
+    error = FakeHttpError(status)
+    error.resp, error.content = MagicMock(status=status), content
+    return error
+
+
 class DriveCheckpointTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -63,6 +73,24 @@ class DriveCheckpointTests(unittest.TestCase):
         self.assertEqual(chunk.call_count, 3)
         sleep.assert_called_once_with(1)
         self.files.delete.assert_called_once_with(fileId='previous')
+
+    def test_rate_limit_after_a_timeout_resumes_the_upload(self):
+        # Drive can answer the status request that follows a timeout with a rate-limit error.
+        chunk = self.files.create.return_value.next_chunk
+        limited = http_error(403, b'{"error": {"errors": [{"reason": "rateLimitExceeded"}]}}')
+        chunk.side_effect = [TimeoutError('The read operation timed out'), limited, chunk.return_value]
+        with patch('drive_checkpoints.time.sleep') as sleep:
+            self.store.upload(self.path)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.files.delete.assert_called_once_with(fileId='previous')
+
+    def test_full_storage_is_not_retried(self):
+        chunk = self.files.create.return_value.next_chunk
+        chunk.side_effect = http_error(403, b'{"error": {"errors": [{"reason": "storageQuotaExceeded"}]}}')
+        with patch('drive_checkpoints.time.sleep') as sleep, self.assertRaises(FakeHttpError):
+            self.store.upload(self.path)
+        sleep.assert_not_called()
+        self.files.delete.assert_not_called()
 
     def test_changed_previous_file_is_not_deleted(self):
         self.files.get.return_value.execute.return_value['parents'] = ['other-folder']
