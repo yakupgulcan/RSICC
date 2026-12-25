@@ -109,5 +109,61 @@ class DriveCheckpointTests(unittest.TestCase):
         self.files.list.assert_not_called()
 
 
+class PostponedUploadTests(unittest.TestCase):
+    """A Drive failure at one epoch must not stop training, nor leave a mismatched pair on Drive."""
+    LATEST, BEST = 'checkpoint_X.pth.tar', 'BEST_checkpoint_X.pth.tar'
+
+    def setUp(self):
+        service = MagicMock()
+        service.files.return_value.get.return_value.execute.return_value = {
+            'mimeType': 'application/vnd.google-apps.folder'}
+        self.store = DriveCheckpoints('run-folder', service)
+        self.drive = {}  # file name -> epoch stored on Drive
+        self.epoch = 0
+        self.failing = {}  # epoch -> (file name, error)
+        self.store.upload = self.upload
+
+    def upload(self, path):
+        name, error = self.failing.get(self.epoch, (None, None))
+        if name == path.name:
+            raise error
+        self.drive[path.name] = self.epoch
+
+    def save(self, epoch, is_best):
+        self.epoch = epoch
+        self.store.upload_or_postpone([self.BEST, self.LATEST] if is_best else [self.LATEST])
+
+    def test_failed_upload_is_done_after_the_next_epoch(self):
+        self.failing = {2: (self.LATEST, http_error(403, b'rateLimitExceeded'))}
+        self.save(1, True)
+        self.save(2, False)
+        self.assertEqual(self.drive, {self.BEST: 1, self.LATEST: 1})
+        self.save(3, False)
+        self.assertEqual(self.drive, {self.BEST: 1, self.LATEST: 3})
+        self.assertEqual(self.store.pending, [])
+
+    def test_latest_waits_for_a_failed_best(self):
+        self.failing = {2: (self.BEST, http_error(403, b'rateLimitExceeded'))}
+        self.save(1, True)
+        self.save(2, True)
+        self.assertEqual(self.drive, {self.BEST: 1, self.LATEST: 1})
+        self.save(3, False)  # not an improvement, but the best file of epoch 2 is still due
+        self.assertEqual(self.drive, {self.BEST: 3, self.LATEST: 3})
+
+    def test_failure_after_the_last_epoch_is_raised(self):
+        self.failing = {1: (self.LATEST, http_error(403, b'rateLimitExceeded'))}
+        self.save(1, False)
+        with self.assertRaises(FakeHttpError):
+            self.store.upload_pending()
+        self.failing = {}
+        self.store.upload_pending()
+        self.assertEqual(self.drive, {self.LATEST: 1})
+
+    def test_permanent_error_still_stops_training(self):
+        self.failing = {1: (self.LATEST, http_error(403, b'storageQuotaExceeded'))}
+        with self.assertRaises(FakeHttpError):
+            self.save(1, False)
+
+
 if __name__ == '__main__':
     unittest.main()

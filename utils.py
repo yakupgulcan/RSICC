@@ -281,11 +281,12 @@ def save_checkpoint(args, data_name, state, is_best, drive_store=None):
     filename = 'checkpoint_' + data_name + '.pth.tar'
     path = args.savepath
     os.makedirs(path, exist_ok=True)
-    names = [filename] + (['BEST_' + filename] if is_best else [])
-    for name in names:
-        torch.save(state, os.path.join(path, name))
-        if drive_store is not None:
-            drive_store.upload(os.path.join(path, name))
+    names = (['BEST_' + filename] if is_best else []) + [filename]
+    paths = [os.path.join(path, name) for name in names]
+    for file in paths:
+        torch.save(state, file)
+    if drive_store is not None:
+        drive_store.upload_or_postpone(paths)
 
 
 class AverageMeter(object):

@@ -85,6 +85,7 @@ class DriveCheckpoints:
         folder = self.service.files().get(fileId=folder_id, fields='id,mimeType,trashed').execute(num_retries=RETRIES)
         if folder['mimeType'] != 'application/vnd.google-apps.folder' or folder.get('trashed'):
             raise ValueError('Checkpoint destination must be an active Drive folder.')
+        self.pending = []  # local files whose upload is still to be done
 
     def files(self, name):
         if not re.fullmatch(r'(BEST_)?checkpoint_[A-Za-z0-9_]+\.pth\.tar', name):
@@ -126,6 +127,29 @@ class DriveCheckpoints:
             # Delete only the captured previous checkpoint IDs, after verifying the new upload.
             self.service.files().delete(fileId=old['id']).execute(num_retries=RETRIES)
         print(f'Drive checkpoint saved: {path.name}', flush=True)
+
+    def upload_or_postpone(self, paths):
+        """Upload the files in order; after a temporary Drive failure keep the rest for the next call.
+
+        The order matters: a file is never uploaded before the ones ahead of it. With the best
+        checkpoint first, the latest checkpoint on Drive never refers to a best one missing there.
+        """
+        paths = [Path(path) for path in paths]
+        self.pending = [path for path in self.pending if path not in paths] + paths
+        self.pending.sort(key=lambda path: not path.name.startswith('BEST_'))
+        try:
+            self.upload_pending()
+        except Exception as error:
+            if not is_temporary(error):
+                raise
+            print('\nWARNING: Drive upload failed; training continues and the upload is tried again after '
+                  'the next epoch. Waiting: ' + ', '.join(path.name for path in self.pending), flush=True)
+
+    def upload_pending(self):
+        """Upload what is still waiting; an error is raised, not postponed."""
+        while self.pending:
+            self.upload(self.pending[0])
+            self.pending.pop(0)
 
     def download(self, name, destination):
         from googleapiclient.http import MediaIoBaseDownload

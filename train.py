@@ -276,6 +276,9 @@ def main(args):
                  'optimizers': state_dicts(optimizers), 'schedulers': state_dicts(schedulers)}
         save_checkpoint(args, checkpoint_name, state, is_best, drive_store=drive_store)
 
+    if drive_store is not None:
+        drive_store.upload_pending()  # the run counts as finished only with its checkpoints on Drive
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Image_Change_Captioning')
